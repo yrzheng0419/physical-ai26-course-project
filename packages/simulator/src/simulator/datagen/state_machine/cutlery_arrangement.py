@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 from isaaclab.utils.math import (
@@ -55,9 +56,11 @@ _GRASP_YAW_OFFSET: float = math.pi / 2.0
 # Horizontal retreat (m) toward the robot base applied to approach + grasp
 # targets. Per-object so each cutlery item can be tuned independently
 # (e.g. knife may grab better with no retreat than fork).
+# Course-project experiments: SM_FORK_RETREAT / SM_KNIFE_RETREAT override the
+# values below without editing this file, so several variants can run at once.
 _GRASP_RETREAT_PER_OBJECT: dict[str, float] = {
-    "fork": 0.025,
-    "knife": 0.025,
+    "fork": float(os.environ.get("SM_FORK_RETREAT", 0.025)),
+    "knife": float(os.environ.get("SM_KNIFE_RETREAT", 0.025)),
 }
 
 _PLACE_OFFSET = 0.10
@@ -76,9 +79,17 @@ _FRANKA_REST_JOINT_POS = {
     "panda_finger_joint2": 0.04,
 }
 
-# Pick order: fork first (place on +y / left of plate), then knife (place on -y / right)
-_PICK_ORDER = (_KNIFE_NAME, _FORK_NAME)
-_PLACE_X_SIGNS = (+1.0, -1.0)  # fork → +x of plate, knife → -x of plate
+# Pick order. Default (as shipped): knife first, then fork. Set SM_PICK_ORDER=fork_first
+# to pick the fork first: in the evaluation layout the knife starts behind the fork and
+# its path to the +x side of the plate crosses the fork's start area.
+# Place sides: fork -> -x of the plate (left), knife -> +x of the plate (right).
+if os.environ.get("SM_PICK_ORDER", "knife_first") == "fork_first":
+    _PICK_ORDER = (_FORK_NAME, _KNIFE_NAME)
+    _PLACE_X_SIGNS = (-1.0, +1.0)
+else:
+    _PICK_ORDER = (_KNIFE_NAME, _FORK_NAME)
+    _PLACE_X_SIGNS = (+1.0, -1.0)
+print(f"[SM config] pick order={_PICK_ORDER} grasp retreat={_GRASP_RETREAT_PER_OBJECT}", flush=True)
 
 _PHASE_DURATIONS_PER_OBJECT = (180, 130, 20, 160, 170, 15, 50)
 _PHASES_PER_OBJECT = len(_PHASE_DURATIONS_PER_OBJECT)

@@ -60,7 +60,7 @@ _GRASP_YAW_OFFSET: float = math.pi / 2.0
 # values below without editing this file, so several variants can run at once.
 _GRASP_RETREAT_PER_OBJECT: dict[str, float] = {
     "fork": float(os.environ.get("SM_FORK_RETREAT", 0.025)),
-    "knife": float(os.environ.get("SM_KNIFE_RETREAT", 0.025)),
+    "knife": float(os.environ.get("SM_KNIFE_RETREAT", 0.0)),
 }
 
 _PLACE_OFFSET = 0.10
@@ -83,7 +83,7 @@ _FRANKA_REST_JOINT_POS = {
 # to pick the fork first: in the evaluation layout the knife starts behind the fork and
 # its path to the +x side of the plate crosses the fork's start area.
 # Place sides: fork -> -x of the plate (left), knife -> +x of the plate (right).
-if os.environ.get("SM_PICK_ORDER", "knife_first") == "fork_first":
+if os.environ.get("SM_PICK_ORDER", "fork_first") == "fork_first":
     _PICK_ORDER = (_FORK_NAME, _KNIFE_NAME)
     _PLACE_X_SIGNS = (-1.0, +1.0)
 else:

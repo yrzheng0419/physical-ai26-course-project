@@ -181,6 +181,27 @@ def _replace_recorder_manager(env, env_cfg, args_cli):
 _FALL_THRESHOLD_Z: float = 0.0
 
 
+# ---- Diagnostics (course-project addition): log start/end positions of every attempt ----
+import json as _json
+
+_DIAG_STATE: dict = {}
+_DIAG_OBJECTS = ("fork", "knife", "plate", "blue_cup", "pink_cup",
+                 "green_block", "blue_block", "red_block", "storage_box")
+
+
+def _diag_positions(env) -> dict:
+    """Env-local xyz (m) of the task objects in env 0, rounded to mm."""
+    out = {}
+    for name in _DIAG_OBJECTS:
+        try:
+            obj = env.scene[name]
+        except KeyError:
+            continue
+        pos = (obj.data.root_pos_w - env.scene.env_origins)[0].tolist()
+        out[name] = [round(v, 4) for v in pos]
+    return out
+
+
 def _any_object_fell(env, object_names, z_threshold: float) -> bool:
     """Return True if any named scene object has root_pos_w.z below z_threshold."""
     for name in object_names:
@@ -244,6 +265,15 @@ def _on_episode_done(
             env.recorder_manager.exported_successful_episode_count + resume_recorded_demo_count
         )
         print(f"Recorded {current_recorded_demo_count} successful demonstrations.")
+
+    print("[DIAG] " + _json.dumps({
+        "attempt": next_episode_idx,
+        "success": [bool(x) for x in successes],
+        "init": _DIAG_STATE.get("init"),
+        "final": _diag_positions(env),
+        "fell": bool(_DIAG_STATE.get("fell", False)),
+    }), flush=True)
+    _DIAG_STATE.clear()
 
     # RecorderManager exports the episode from its pre-reset hook.  In
     # particular, LeRobotRecorderManager.finalize() only finalizes the dataset
@@ -368,6 +398,7 @@ def main():
                         if args_cli.record:
                             print("Start Recording!!!")
                         start_record_state = True
+                        _DIAG_STATE["init"] = _diag_positions(env)
 
                     sm.pre_step(env)
                     actions = sm.get_action(env)
@@ -382,6 +413,7 @@ def main():
                             "episode and skipping to next."
                         )
                         sm._episode_done = True
+                        _DIAG_STATE["fell"] = True
 
                 if rate_limiter:
                     rate_limiter.sleep(env)

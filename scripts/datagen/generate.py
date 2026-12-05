@@ -202,6 +202,48 @@ def _diag_positions(env) -> dict:
     return out
 
 
+# Optional camera snapshots for failure analysis. Set DIAG_SNAPSHOT_DIR to a folder to
+# save, for every attempt: front camera at the start, front + wrist camera right after
+# each object is lifted, and front camera at the end. Unset = no snapshots, no overhead.
+import os as _os
+
+_SNAP_DIR = _os.environ.get("DIAG_SNAPSHOT_DIR")
+_LIFT_DONE_PHASE = 4      # state-machine phase that starts right after "lift" (per object)
+_PHASES_PER_OBJECT_SM = 7
+
+
+def _save_camera(env, cam_name: str, path: str) -> None:
+    try:
+        rgb = env.scene[cam_name].data.output["rgb"][0, ..., :3].detach().cpu().numpy().astype("uint8")
+        from PIL import Image
+        Image.fromarray(rgb).save(path)
+    except Exception as e:  # never break data collection because of a snapshot
+        print(f"[DIAG] snapshot {cam_name} failed: {e}", flush=True)
+
+
+def _diag_snapshot(env, sm, attempt: int, tag: str, cams=("front",)) -> None:
+    if not _SNAP_DIR:
+        return
+    _os.makedirs(_SNAP_DIR, exist_ok=True)
+    for cam in cams:
+        _save_camera(env, cam, _os.path.join(_SNAP_DIR, f"attempt{attempt:03d}_{tag}_{cam}.png"))
+
+
+def _diag_step_snapshots(env, sm, attempt: int) -> None:
+    """Call after every env.step(): takes the start and after-lift snapshots."""
+    if not _SNAP_DIR:
+        return
+    if not _DIAG_STATE.get("snap_start"):
+        _diag_snapshot(env, sm, attempt, "start")
+        _DIAG_STATE["snap_start"] = True
+    event, step = getattr(sm, "_event", None), getattr(sm, "_step_count", None)
+    if event is not None and step == 0 and event % _PHASES_PER_OBJECT_SM == _LIFT_DONE_PHASE:
+        key = f"snap_lift{event // _PHASES_PER_OBJECT_SM + 1}"
+        if not _DIAG_STATE.get(key):
+            _diag_snapshot(env, sm, attempt, key[5:], cams=("front", "wrist"))
+            _DIAG_STATE[key] = True
+
+
 def _any_object_fell(env, object_names, z_threshold: float) -> bool:
     """Return True if any named scene object has root_pos_w.z below z_threshold."""
     for name in object_names:
@@ -266,6 +308,7 @@ def _on_episode_done(
         )
         print(f"Recorded {current_recorded_demo_count} successful demonstrations.")
 
+    _diag_snapshot(env, sm, next_episode_idx, "end")
     print("[DIAG] " + _json.dumps({
         "attempt": next_episode_idx,
         "success": [bool(x) for x in successes],
@@ -404,6 +447,7 @@ def main():
                     actions = sm.get_action(env)
                     env.step(actions)
                     sm.advance()
+                    _diag_step_snapshots(env, sm, next_episode_idx)
 
                     if fall_check_object_names and _any_object_fell(
                         env, fall_check_object_names, _FALL_THRESHOLD_Z

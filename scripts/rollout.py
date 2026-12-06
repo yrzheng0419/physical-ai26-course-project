@@ -21,8 +21,6 @@ from pathlib import Path as _Path
 # Extend whenever draccus.utils.DecodingError surfaces a new field.
 _LEROBOT_INCOMPAT_CONFIG_FIELDS: tuple[str, ...] = (
     "use_peft",
-    "resize_shape",
-    "crop_ratio",
     "compile_model",
     "compile_mode",
 )
@@ -537,7 +535,7 @@ def open_rollout_log(env_cfg, task_id: str, env) -> RolloutLogWriter:
     """
     eval_file = _repo_relative(inspect.getsourcefile(type(env_cfg)))
     eval_sha = file_sha256(eval_file)
-    path = os.path.join("outputs", "rollout", f"{time.strftime('%Y%m%d-%H%M%S')}.jsonl")
+    path = os.path.join("outputs", "rollout", f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.jsonl")
     header = {
         "eval_file": eval_file,
         "eval_sha256": eval_sha,

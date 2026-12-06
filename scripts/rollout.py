@@ -553,6 +553,54 @@ def open_rollout_log(env_cfg, task_id: str, env) -> RolloutLogWriter:
     return writer
 
 
+# ---- Diagnostics (course-project addition) -------------------------------------------------
+# Prints one "[DIAG] {...}" line per episode with the start and end positions of the task
+# objects (same format as scripts/datagen/generate.py, so the failure-analysis notebook reads
+# both). With DIAG_SNAPSHOT_DIR set, also saves front/wrist camera images at the start,
+# every DIAG_SNAPSHOT_EVERY steps (default 600 = 10 s at 60 Hz), and at the end. Env 0 only.
+import json as _json
+
+_DIAG_OBJECTS = ("fork", "knife", "plate", "blue_cup", "pink_cup",
+                 "green_block", "blue_block", "red_block", "storage_box")
+_SNAP_DIR = os.environ.get("DIAG_SNAPSHOT_DIR")
+_SNAP_EVERY = int(os.environ.get("DIAG_SNAPSHOT_EVERY", "600"))
+
+
+def _diag_positions(env) -> dict:
+    out = {}
+    for name in _DIAG_OBJECTS:
+        try:
+            obj = env.scene[name]
+        except KeyError:
+            continue
+        pos = (obj.data.root_pos_w - env.scene.env_origins)[0].tolist()
+        out[name] = [round(v, 4) for v in pos]
+    return out
+
+
+def _diag_grab(env) -> dict:
+    imgs = {}
+    for cam in ("front", "wrist"):
+        try:
+            imgs[cam] = env.scene[cam].data.output["rgb"][0, ..., :3].clone()
+        except Exception:
+            pass
+    return imgs
+
+
+def _diag_save(imgs: dict, attempt: int, tag: str) -> None:
+    if not _SNAP_DIR or not imgs:
+        return
+    try:
+        from PIL import Image
+        os.makedirs(_SNAP_DIR, exist_ok=True)
+        for cam, t in imgs.items():
+            Image.fromarray(t.cpu().numpy().astype("uint8")).save(
+                os.path.join(_SNAP_DIR, f"attempt{attempt:03d}_{tag}_{cam}.png"))
+    except Exception as e:
+        print(f"[DIAG] snapshot failed: {e}", flush=True)
+
+
 def main():
     task_id = resolve_task(args_cli.task)
     args_cli.task = task_id
@@ -666,6 +714,7 @@ def main():
         controller.reset()
         done_mask = torch.zeros(num_envs, dtype=torch.bool, device=env.device)
         success_mask = torch.zeros(num_envs, dtype=torch.bool, device=env.device)
+        diag_t, diag_init, diag_last_pos, diag_last_imgs, diag_reported = 0, None, None, {}, False
 
         while simulation_app.is_running():
             with torch.inference_mode():
@@ -676,6 +725,14 @@ def main():
                 policy_obs_dict = preprocess_obs_dict(
                     obs_dict["policy"], language_instruction
                 )
+                diag_last_pos = _diag_positions(env)
+                if diag_t == 0:
+                    diag_init = diag_last_pos
+                if _SNAP_DIR:
+                    diag_last_imgs = _diag_grab(env)
+                    if diag_t % _SNAP_EVERY == 0:
+                        _diag_save(diag_last_imgs, episodes_done + 1, "start" if diag_t == 0 else f"t{diag_t:05d}")
+                diag_t += 1
                 actions = policy.get_action(policy_obs_dict).to(env.device)
                 obs_dict, _, reset_terminated, reset_time_outs, _ = env.step(actions)
 
@@ -683,6 +740,17 @@ def main():
                 # A success DoneTerm reports via `terminated`; time out via `truncated`.
                 success_mask |= reset_terminated & newly_done
                 done_mask |= reset_terminated | reset_time_outs
+                if bool(newly_done[0]) and not diag_reported:
+                    diag_reported = True
+                    _diag_save(diag_last_imgs, episodes_done + 1, "end")
+                    print("[DIAG] " + _json.dumps({
+                        "attempt": episodes_done + 1,
+                        "success": [bool(success_mask[0])],
+                        "init": diag_init,
+                        "final": diag_last_pos,
+                        "fell": False,
+                        "steps": diag_t,
+                    }), flush=True)
                 if bool(done_mask.all()):
                     break
                 if rate_limiter:

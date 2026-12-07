@@ -315,6 +315,7 @@ def _on_episode_done(
         "init": _DIAG_STATE.get("init"),
         "final": _diag_positions(env),
         "fell": bool(_DIAG_STATE.get("fell", False)),
+        "recovery": list(getattr(sm, "recovery_log", [])),
     }), flush=True)
     _DIAG_STATE.clear()
 

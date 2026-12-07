@@ -94,6 +94,35 @@ print(f"[SM config] pick order={_PICK_ORDER} grasp retreat={_GRASP_RETREAT_PER_O
 _PHASE_DURATIONS_PER_OBJECT = (180, 130, 20, 160, 170, 15, 50)
 _PHASES_PER_OBJECT = len(_PHASE_DURATIONS_PER_OBJECT)
 
+# ---------------------------------------------------------------------------
+# Round-3 recovery demonstrations (course project). All off by default.
+#
+# SM_HOVER_JITTER=<m>     Hover above the object at a random horizontal offset of up to this
+#                         radius, then correct back while descending (shows "misaligned -> fix").
+# SM_MISS_PROB=<0..1>     Probability that the FIRST grasp of an object is deliberately aimed
+#                         SM_MISS_OFFSET metres to the side along the finger-closing axis, so the
+#                         fingers close next to the object. At most one deliberate miss per
+#                         episode, so a retry always fits in the 40 s episode.
+# SM_MISS_OFFSET=<m>      Lateral offset of a deliberate miss (default 0.06 m: outside the 8 cm
+#                         finger opening).
+# SM_MISS_OBJECTS=a,b     Objects that may get a deliberate miss (default "fork,knife").
+# SM_LIFT_CHECK=1         After the lift phase, check that the object rose; if not, open the
+#                         gripper and redo hover -> approach -> grasp -> lift once (retry).
+#                         Turned on automatically when SM_MISS_PROB > 0.
+#
+# Retries rewind the shared timeline, so they are meant for --num_envs 1 (the default).
+# ---------------------------------------------------------------------------
+_HOVER_JITTER = float(os.environ.get("SM_HOVER_JITTER", 0.0))
+_MISS_PROB = float(os.environ.get("SM_MISS_PROB", 0.0))
+_MISS_OFFSET = float(os.environ.get("SM_MISS_OFFSET", 0.06))
+_MISS_OBJECTS = tuple(o.strip() for o in os.environ.get("SM_MISS_OBJECTS", "fork,knife").split(",") if o.strip())
+_LIFT_CHECK = os.environ.get("SM_LIFT_CHECK", "1" if _MISS_PROB > 0 else "0") == "1"
+_LIFT_MIN_RISE = 0.03           # m the object must rise during the lift phase to count as grasped
+_MAX_RETRIES_PER_OBJECT = 1
+_LIFT_PHASE, _MOVE_ABOVE_PLACE_PHASE = 3, 4
+print(f"[SM config] hover jitter={_HOVER_JITTER} miss prob={_MISS_PROB} miss offset={_MISS_OFFSET} "
+      f"miss objects={_MISS_OBJECTS} lift check={_LIFT_CHECK}", flush=True)
+
 
 def _constant_gripper(num_envs: int, device: torch.device, value: float) -> torch.Tensor:
     return torch.full((num_envs, 1), value, device=device)
@@ -167,7 +196,9 @@ class CutleryArrangementStateMachine(StateMachineBase):
     The action vector is ``[panda_joint1, ..., panda_joint7, gripper]``.
     """
 
-    MAX_STEPS: int = len(_PICK_ORDER) * sum(_PHASE_DURATIONS_PER_OBJECT) + 100
+    MAX_STEPS: int = (len(_PICK_ORDER) * sum(_PHASE_DURATIONS_PER_OBJECT)
+                      + _MAX_RETRIES_PER_OBJECT * len(_PICK_ORDER) * sum(_PHASE_DURATIONS_PER_OBJECT[:_MOVE_ABOVE_PLACE_PHASE])
+                      + 100)
 
     def __init__(self) -> None:
         self._step_count: int = 0
@@ -184,6 +215,16 @@ class CutleryArrangementStateMachine(StateMachineBase):
         self._current_object_idx: int = 0
         self._event: int = 0
         self._events_dt: list[int] = list(_PHASE_DURATIONS_PER_OBJECT) * len(_PICK_ORDER)
+        self._reset_recovery_state()
+
+    def _reset_recovery_state(self) -> None:
+        """Per-object state of the round-3 recovery demonstrations."""
+        self._attempt_obj_z: torch.Tensor | None = None     # object z when the current attempt started
+        self._hover_offset_xy: torch.Tensor | None = None   # jitter for the current attempt
+        self._miss_offset_xy: torch.Tensor | None = None    # deliberate-miss offset for the current attempt
+        self._retries: int = 0                              # retries used for the current object
+        self._episode_misses: int = 0                       # deliberate misses so far this episode
+        self.recovery_log: list[str] = []                   # what happened, for the [DIAG] line / console
 
     # ------------------------------------------------------------------
     # StateMachineBase interface
@@ -267,6 +308,23 @@ class CutleryArrangementStateMachine(StateMachineBase):
 
         phase_in_cycle = self._event % _PHASES_PER_OBJECT
 
+        # --- Round-3 recovery logic -------------------------------------------------
+        if phase_in_cycle == 0 and self._step_count == 0:
+            self._start_attempt(obj_name, obj_pos_w, obj_quat_w, num_envs, device)
+        if (_LIFT_CHECK and phase_in_cycle == _MOVE_ABOVE_PLACE_PHASE and self._step_count == 0
+                and self._attempt_obj_z is not None):
+            lifted = (obj_pos_w[:, 2] - self._attempt_obj_z) > _LIFT_MIN_RISE
+            if not bool(lifted.all()) and self._retries < _MAX_RETRIES_PER_OBJECT:
+                self._retries += 1
+                msg = f"{obj_name}: lift failed (rise {float((obj_pos_w[0, 2] - self._attempt_obj_z[0]) * 100):.1f} cm) -> retry"
+                self.recovery_log.append(msg)
+                print(f"[SM recovery] {msg}", flush=True)
+                self._event -= _MOVE_ABOVE_PLACE_PHASE      # back to "move above object" of this object
+                self._step_count = 0
+                self._initial_ee_pos_w = None
+                phase_in_cycle = 0
+                self._start_attempt(obj_name, obj_pos_w, obj_quat_w, num_envs, device)
+
         target_quat_w = self._gripper_down_quat_w(
             obj_quat_w,
             obj_name,
@@ -282,8 +340,16 @@ class CutleryArrangementStateMachine(StateMachineBase):
             _GRASP_RETREAT_PER_OBJECT.get(obj_name, 0.0),
         )
 
+        if self._miss_offset_xy is not None and phase_in_cycle in (1, 2):
+            grasp_anchor_w = grasp_anchor_w.clone()
+            grasp_anchor_w[:, :2] += self._miss_offset_xy
+
         if phase_in_cycle == 0:
-            target_pos_w, gripper_cmd = self._phase_move_above_object(obj_pos_w, num_envs, device)
+            hover_w = obj_pos_w
+            if self._hover_offset_xy is not None:
+                hover_w = obj_pos_w.clone()
+                hover_w[:, :2] += self._hover_offset_xy
+            target_pos_w, gripper_cmd = self._phase_move_above_object(hover_w, num_envs, device)
         elif phase_in_cycle == 1:
             target_pos_w, gripper_cmd = self._phase_approach_object(grasp_anchor_w, num_envs, device)
         elif phase_in_cycle == 2:
@@ -298,6 +364,32 @@ class CutleryArrangementStateMachine(StateMachineBase):
             target_pos_w, gripper_cmd = self._phase_retreat(place_target_w, num_envs, device)
 
         return self._joint_position_franka_action(env, target_pos_w, target_quat_w, gripper_cmd)
+
+    def _start_attempt(self, obj_name, obj_pos_w, obj_quat_w, num_envs, device) -> None:
+        """Called when an object's hover phase starts (first attempt or retry)."""
+        self._attempt_obj_z = obj_pos_w[:, 2].clone()
+        dtype = obj_pos_w.dtype
+        # Hover jitter: uniform in a disk of radius _HOVER_JITTER.
+        if _HOVER_JITTER > 0:
+            r = _HOVER_JITTER * torch.sqrt(torch.rand(num_envs, device=device, dtype=dtype))
+            a = 2 * math.pi * torch.rand(num_envs, device=device, dtype=dtype)
+            self._hover_offset_xy = torch.stack([r * torch.cos(a), r * torch.sin(a)], dim=-1)
+        else:
+            self._hover_offset_xy = None
+        # Deliberate miss: only on the first attempt, sideways along the finger-closing axis.
+        self._miss_offset_xy = None
+        if (self._retries == 0 and self._episode_misses == 0 and _MISS_PROB > 0
+                and obj_name in _MISS_OBJECTS and float(torch.rand(1)) < _MISS_PROB):
+            self._episode_misses += 1
+            quat = self._gripper_down_quat_w(obj_quat_w, obj_name, num_envs, device, dtype,
+                                             yaw_offset=_GRASP_YAW_OFFSET)
+            finger_axis = quat_apply(quat, torch.tensor([[0.0, 1.0, 0.0]], device=device, dtype=dtype).expand(num_envs, 3))
+            axis_xy = finger_axis[:, :2] / torch.linalg.norm(finger_axis[:, :2], dim=-1, keepdim=True).clamp_min(1e-6)
+            sign = 1.0 if float(torch.rand(1)) < 0.5 else -1.0
+            self._miss_offset_xy = sign * _MISS_OFFSET * axis_xy
+            msg = f"{obj_name}: deliberate miss {_MISS_OFFSET * 100:.0f} cm"
+            self.recovery_log.append(msg)
+            print(f"[SM recovery] {msg}", flush=True)
 
     # ------------------------------------------------------------------
     # Phase helpers
@@ -370,6 +462,9 @@ class CutleryArrangementStateMachine(StateMachineBase):
             self._initial_ee_pos_w = None
             self._gripper_down_yaw_w = None
             self._gripper_down_yaw_offset_w = None
+            self._retries = 0
+            self._miss_offset_xy = None
+            self._hover_offset_xy = None
 
     def reset(self) -> None:
         self._step_count = 0
@@ -379,6 +474,7 @@ class CutleryArrangementStateMachine(StateMachineBase):
         self._initial_ee_pos_w = None
         self._gripper_down_yaw_w = None
         self._gripper_down_yaw_offset_w = None
+        self._reset_recovery_state()
 
     # ------------------------------------------------------------------
     # IK / control helpers (same as CupStackingStateMachine)

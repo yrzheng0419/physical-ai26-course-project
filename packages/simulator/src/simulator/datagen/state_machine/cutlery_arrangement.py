@@ -103,8 +103,8 @@ _PHASES_PER_OBJECT = len(_PHASE_DURATIONS_PER_OBJECT)
 #                         SM_MISS_OFFSET metres to the side along the finger-closing axis, so the
 #                         fingers close next to the object. At most one deliberate miss per
 #                         episode, so a retry always fits in the 40 s episode.
-# SM_MISS_OFFSET=<m>      Lateral offset of a deliberate miss (default 0.06 m: outside the 8 cm
-#                         finger opening).
+# SM_MISS_OFFSET=<m>      Lateral offset of a deliberate miss (default 0.08 m: the nearer finger
+#                         lands well clear of the object; 0.06 m still caught the fork's edge).
 # SM_MISS_OBJECTS=a,b     Objects that may get a deliberate miss (default "fork,knife").
 # SM_LIFT_CHECK=1         After the lift phase, check that the object rose; if not, open the
 #                         gripper and redo hover -> approach -> grasp -> lift once (retry).
@@ -114,12 +114,18 @@ _PHASES_PER_OBJECT = len(_PHASE_DURATIONS_PER_OBJECT)
 # ---------------------------------------------------------------------------
 _HOVER_JITTER = float(os.environ.get("SM_HOVER_JITTER", 0.0))
 _MISS_PROB = float(os.environ.get("SM_MISS_PROB", 0.0))
-_MISS_OFFSET = float(os.environ.get("SM_MISS_OFFSET", 0.06))
+_MISS_OFFSET = float(os.environ.get("SM_MISS_OFFSET", 0.08))
 _MISS_OBJECTS = tuple(o.strip() for o in os.environ.get("SM_MISS_OBJECTS", "fork,knife").split(",") if o.strip())
 _LIFT_CHECK = os.environ.get("SM_LIFT_CHECK", "1" if _MISS_PROB > 0 else "0") == "1"
 _LIFT_MIN_RISE = 0.03           # m the object must rise during the lift phase to count as grasped
 _MAX_RETRIES_PER_OBJECT = 1
 _LIFT_PHASE, _MOVE_ABOVE_PLACE_PHASE = 3, 4
+_GRASP_PHASE = 2
+_RECOVERY_ON = _HOVER_JITTER > 0 or _MISS_PROB > 0 or _LIFT_CHECK
+# With recovery demos on, the approach first lines up horizontally at hover height and only
+# then descends, so a misaligned hover is corrected *before* the fingers go down (a diagonal
+# descent from an offset hover clipped the fork and caused unplanned failed grasps).
+_ALIGN_STEPS = 50
 print(f"[SM config] hover jitter={_HOVER_JITTER} miss prob={_MISS_PROB} miss offset={_MISS_OFFSET} "
       f"miss objects={_MISS_OBJECTS} lift check={_LIFT_CHECK}", flush=True)
 
@@ -219,7 +225,8 @@ class CutleryArrangementStateMachine(StateMachineBase):
 
     def _reset_recovery_state(self) -> None:
         """Per-object state of the round-3 recovery demonstrations."""
-        self._attempt_obj_z: torch.Tensor | None = None     # object z when the current attempt started
+        self._attempt_obj_z: torch.Tensor | None = None     # object z when the grasp phase started (settled)
+        self._attempt_obj_yaw: torch.Tensor | None = None   # object yaw when the attempt started
         self._hover_offset_xy: torch.Tensor | None = None   # jitter for the current attempt
         self._miss_offset_xy: torch.Tensor | None = None    # deliberate-miss offset for the current attempt
         self._retries: int = 0                              # retries used for the current object
@@ -311,6 +318,8 @@ class CutleryArrangementStateMachine(StateMachineBase):
         # --- Round-3 recovery logic -------------------------------------------------
         if phase_in_cycle == 0 and self._step_count == 0:
             self._start_attempt(obj_name, obj_pos_w, obj_quat_w, num_envs, device)
+        if phase_in_cycle == _GRASP_PHASE and self._step_count == 0:
+            self._attempt_obj_z = obj_pos_w[:, 2].clone()   # object has settled on the table by now
         if (_LIFT_CHECK and phase_in_cycle == _MOVE_ABOVE_PLACE_PHASE and self._step_count == 0
                 and self._attempt_obj_z is not None):
             lifted = (obj_pos_w[:, 2] - self._attempt_obj_z) > _LIFT_MIN_RISE
@@ -323,6 +332,12 @@ class CutleryArrangementStateMachine(StateMachineBase):
                 self._step_count = 0
                 self._initial_ee_pos_w = None
                 phase_in_cycle = 0
+                # The failed grasp may have turned the object: rotate the cached grasp yaw by
+                # the same amount (works for the knife too, whose base yaw is fixed to 0).
+                if self._gripper_down_yaw_w is not None and self._attempt_obj_yaw is not None:
+                    d_yaw = _yaw_from_quat_wxyz(obj_quat_w).to(self._gripper_down_yaw_w.dtype) - self._attempt_obj_yaw
+                    d_yaw = torch.atan2(torch.sin(d_yaw), torch.cos(d_yaw))
+                    self._gripper_down_yaw_w = self._gripper_down_yaw_w + d_yaw
                 self._start_attempt(obj_name, obj_pos_w, obj_quat_w, num_envs, device)
 
         target_quat_w = self._gripper_down_quat_w(
@@ -352,6 +367,9 @@ class CutleryArrangementStateMachine(StateMachineBase):
             target_pos_w, gripper_cmd = self._phase_move_above_object(hover_w, num_envs, device)
         elif phase_in_cycle == 1:
             target_pos_w, gripper_cmd = self._phase_approach_object(grasp_anchor_w, num_envs, device)
+            if _RECOVERY_ON and self._step_count < _ALIGN_STEPS:
+                target_pos_w = target_pos_w.clone()
+                target_pos_w[:, 2] = obj_pos_w[:, 2] + _HOVER_Z_OFFSET   # line up at hover height first
         elif phase_in_cycle == 2:
             target_pos_w, gripper_cmd = self._phase_grasp(grasp_anchor_w, num_envs, device)
         elif phase_in_cycle == 3:
@@ -367,7 +385,8 @@ class CutleryArrangementStateMachine(StateMachineBase):
 
     def _start_attempt(self, obj_name, obj_pos_w, obj_quat_w, num_envs, device) -> None:
         """Called when an object's hover phase starts (first attempt or retry)."""
-        self._attempt_obj_z = obj_pos_w[:, 2].clone()
+        self._attempt_obj_z = None
+        self._attempt_obj_yaw = _yaw_from_quat_wxyz(obj_quat_w).to(obj_pos_w.dtype)
         dtype = obj_pos_w.dtype
         # Hover jitter: uniform in a disk of radius _HOVER_JITTER.
         if _HOVER_JITTER > 0:
@@ -465,6 +484,7 @@ class CutleryArrangementStateMachine(StateMachineBase):
             self._retries = 0
             self._miss_offset_xy = None
             self._hover_offset_xy = None
+            self._attempt_obj_z = None
 
     def reset(self) -> None:
         self._step_count = 0
